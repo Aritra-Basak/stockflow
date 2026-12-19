@@ -19,6 +19,7 @@ This guide focuses on the *why* and *how* behind them.
 7. [Race conditions: what they are and how StockFlow handles them](#7-race-conditions-what-they-are-and-how-stockflow-handles-them)
 8. [Test cases and how they are handled](#8-test-cases-and-how-they-are-handled)
 9. [Where to change things](#9-where-to-change-things)
+10. [Java records: how the DTOs are written](#10-java-records-how-the-dtos-are-written)
 
 ---
 
@@ -106,7 +107,7 @@ and `web` (lets the React router handle page refreshes).
 | **Order status** | `PLACED`, `SHIPPED`, `DELIVERED` or `CANCELLED`. See [6.4](#64-the-order-lifecycle). |
 | **JWT** | JSON Web Token. A signed string the server gives you at login. You send it back on every request as `Authorization: Bearer <token>`. |
 | **Entity** | A Java class stored in the database (`User`, `Product`, `Order`, `OrderItem`). |
-| **DTO** | Data Transfer Object: the shape of JSON sent and received (e.g. `OrderRequest`, `OrderResponse`). |
+| **DTO** | Data Transfer Object: the shape of JSON sent and received (e.g. `OrderRequest`, `OrderResponse`). Written as Java **records**, see [section 10](#10-java-records-how-the-dtos-are-written). |
 | **Transaction** | A group of database changes that either **all** happen or **none** do. |
 | **Optimistic locking** | A way to detect two requests changing the same row at once. See [section 7](#7-race-conditions-what-they-are-and-how-stockflow-handles-them). |
 | **Seeder** | `DataSeeder`, which fills the empty database with demo data every time the app starts. |
@@ -247,6 +248,9 @@ Things to notice:
 
 - **No server-side session.** The token *is* the session. The server only needs the secret key to verify it
   (`app.jwt.secret`, override it with the `JWT_SECRET` environment variable).
+- **CSRF protection is turned off** (`csrf.disable()` in `SecurityConfig`). CSRF attacks work because browsers send
+  cookies automatically. StockFlow sends the token in a header, which a browser never adds on its own, so CSRF
+  protection is not needed.
 - **The filter reloads the user from the database** on every request, so a deleted account cannot keep using an
   old token.
 - **An invalid or expired token is not an error in the filter.** The request just continues as anonymous, and
@@ -485,7 +489,98 @@ All automated tests are in `src/test/java/com/aritra/stockflow/StockFlowApiTests
 | 7 | `customersCannotSeeOtherCustomersOrders` | A newly registered customer → `GET /api/orders/1` (seeded order of the demo customer) | `404` | Privacy: customers cannot read others' orders, and the `404` does not reveal that the order exists |
 | 8 | `concurrentOrdersNeverOversell` | Product with stock 5; **12 threads** each order 1 unit at the same time | Stock never below 0, and successful orders = units that left stock | Race-condition safety (optimistic locking) |
 
-### 8.3 A closer look at the concurrency test (#8)
+### 8.3 How each test is resolved
+
+What happens inside the application, step by step, to give each expected result.
+
+**Test 1: `apiRejectsRequestsWithoutToken` → `401`**
+
+1. `JwtAuthenticationFilter` finds no `Authorization: Bearer` header, so no user is set for the request.
+2. `SecurityConfig` requires every `/api/**` path except register and login to be authenticated:
+   ```java
+   .requestMatchers("/api/auth/register", "/api/auth/login").permitAll()
+   .requestMatchers("/api/**").authenticated()
+   ```
+3. Spring Security calls the `authenticationEntryPoint`, which writes `401 "Please log in to continue"`. This runs
+   before any controller, so the JSON is written by hand in the same shape as `ApiError`.
+
+**Test 2: `loginFailsWithWrongPassword` → `401`**
+
+1. `AuthService.login` calls `authenticationManager.authenticate(...)`.
+2. Spring Security loads the user through `AppUserDetailsService` and compares the password with the BCrypt hash.
+   They don't match, so it throws `BadCredentialsException`.
+3. `GlobalExceptionHandler.handleAuthentication` returns `401 "Invalid email or password"`. The message doesn't say
+   whether the email or the password was wrong, so nobody can use it to find out which emails are registered.
+
+**Test 3: `testCustomersFromPropertiesCanLogIn` → 3 × `200`, role `CUSTOMER`**
+
+1. `SeedProperties` is a record bound to `app.seed.*` with `@ConfigurationProperties`. Each account is validated
+   (`@NotBlank`, `@Email`), so a typo in `application.properties` stops the app at startup instead of failing later.
+2. `DataSeeder` saves each account as a `CUSTOMER` with a BCrypt-hashed password.
+3. Login then follows the normal flow from [6.2](#62-logging-in-and-making-authenticated-requests), and the
+   response contains `user.role = CUSTOMER`.
+
+**Test 4: `customerCannotCreateProducts` → `403`**
+
+1. The token is valid, so the customer **is** authenticated. That's why the answer is `403`, not `401`.
+2. `ProductController.createProduct` carries `@PreAuthorize("hasRole('ADMIN')")`. The customer only has
+   `ROLE_CUSTOMER`, so Spring throws `AccessDeniedException` before the method runs.
+3. `GlobalExceptionHandler.handleAccessDenied` returns `403 "You do not have permission to perform this action"`.
+   The product is never created.
+
+**Test 5: `placingAndCancellingAnOrderUpdatesStock` → stock 10 → 7 → 10**
+
+*Placing the order* (`OrderService.placeOrder`):
+
+1. The stock check passes (10 ≥ 3), and `product.removeStock(3)` leaves 7.
+2. `order.addItem(product, 3)` copies the unit price (100.00) into the line and adds 3 × 100 = 300 to the total.
+3. `saveAndFlush` saves the order together with its items (`cascade = ALL` on `Order.items`).
+
+*Cancelling it* (`OrderService.cancelOrder` → `moveToStatus`):
+
+1. `OrderStatus.PLACED.canMoveTo(CANCELLED)` is `true`.
+2. For every item, `product.addStock(quantity)` returns the units, so stock is back to 10.
+3. The status becomes `CANCELLED`.
+4. There is no `save()` call. The entities were loaded inside the transaction, so Hibernate writes every change
+   automatically when the transaction commits. This is called *dirty checking*.
+
+**Test 6: `orderingMoreThanAvailableIsRejected` → `400`, stock unchanged**
+
+1. `OrderService.placeOrder` checks the stock before changing it:
+   ```java
+   if (product.getStockQuantity() < quantity) {
+       throw new BusinessException("Not enough stock for %s. Requested %d, available %d." ...);
+   }
+   ```
+2. `GlobalExceptionHandler.handleBusiness` returns `400` with that message, which the UI shows to the user.
+3. The exception rolls back the `@Transactional` method. In an order with several items, even lines that already
+   reduced stock are undone.
+
+**Test 7: `customersCannotSeeOtherCustomersOrders` → `404`**
+
+1. Registering returns a token straight away, so the new customer is logged in without a separate login call.
+2. `OrderService.getOrder` calls `findVisibleOrder`:
+   ```java
+   if (!isAdmin(user) && !order.getCustomer().getId().equals(user.getId())) {
+       throw new NotFoundException("Order " + id + " not found");
+   }
+   ```
+3. The answer is deliberately `404`, not `403`. A `403` would say "this order exists, but it isn't yours", which
+   lets someone discover valid order ids. A `404` reveals nothing.
+
+**Test 8: `concurrentOrdersNeverOversell` → no overselling**
+
+1. Every product update runs as `UPDATE … WHERE id = ? AND version = ?` because of `@Version` on `Product`.
+2. When two threads change the same product, the second update matches zero rows, Hibernate throws
+   `ObjectOptimisticLockingFailureException`, and that thread's whole transaction rolls back. Over HTTP this would
+   be `409 Conflict`.
+3. `saveAndFlush` makes the clash happen inside `placeOrder`, while the transaction can still be rolled back.
+4. Threads that run after stock reaches 0 fail the normal stock check (`BusinessException`).
+
+The full explanation is in [section 7](#7-race-conditions-what-they-are-and-how-stockflow-handles-them), and the
+test itself is examined in [8.4](#84-a-closer-look-at-the-concurrency-test-8).
+
+### 8.4 A closer look at the concurrency test (#8)
 
 ```java
 int stock = 5;
@@ -505,7 +600,7 @@ assertThat(successfulOrders).isEqualTo(stock - remaining);
   that matters is the second assertion: **every successful order is matched by exactly one unit leaving stock, and
   stock never goes negative.**
 
-### 8.4 Running the tests
+### 8.5 Running the tests
 
 ```powershell
 # All tests (skip the React build to save time)
@@ -523,7 +618,7 @@ dynamically" are harmless.
 > **PowerShell tip:** always type `.\mvnw.cmd`, with the `.\`. PowerShell does not run scripts from the current
 > folder by name alone.
 
-### 8.5 Request validation (what the API rejects with `400`)
+### 8.6 Request validation (what the API rejects with `400`)
 
 | Request | Field | Rule |
 |---|---|---|
@@ -541,7 +636,7 @@ dynamically" are harmless.
 | | `items[].quantity` | 1 to 100, and not more than the stock available |
 | Order status | `status` | required, must be a valid move (see [6.4](#64-the-order-lifecycle)) |
 
-### 8.6 Manual test checklist
+### 8.7 Manual test checklist
 
 Use this after a change to check the main flows by hand (start the jar, open http://localhost:8080):
 
@@ -560,13 +655,16 @@ Use this after a change to check the main flows by hand (start the jar, open htt
 | M11 | Run the script in [section 7](#try-it-yourself-powershell-app-running-on-port-8080) | Successful orders + stock left = starting stock |
 | M12 | Refresh the browser on `/orders` | The Orders page reloads (no 404) |
 
-### 8.7 Not covered by automated tests yet
+### 8.8 Not covered by automated tests yet
 
 Good candidates for new tests:
 
 - Invalid status moves (e.g. `DELIVERED → SHIPPED`) and customers calling `PATCH /status`
 - Product validation errors and the duplicate-SKU rule
+- Registering with an email that already exists
 - Deleting a product that appears in an order
+- An admin opening or cancelling another customer's order
+- An expired or tampered JWT (should give `401`)
 - Dashboard figures for admin vs customer
 - The React UI. There are no frontend tests yet; Vitest + React Testing Library would fit the Vite setup.
 
@@ -589,3 +687,61 @@ When adding a backend test, follow the existing pattern: create your own data wi
 | Add a new page | Component in `frontend/src/pages`, route in `App.jsx`, menu entry in `Layout.jsx`, path in `SpaController.java` |
 | Change colours or fonts | CSS variables at the top of `frontend/src/index.css` |
 | Change the demo products or orders | `DataSeeder.java` |
+
+---
+
+## 10. Java records: how the DTOs are written
+
+Every class in the `dto` package (and `SeedProperties`) is a **record**. Here is `ProductResponse`:
+
+```java
+public record ProductResponse(
+        Long id, String sku, String name, String category,
+        BigDecimal price, int stockQuantity, boolean lowStock) {
+
+    public static ProductResponse from(Product product) { ... }
+}
+```
+
+### What a record is
+
+A **record** (Java 16+) is a short way to write a class whose only job is to **carry data that never changes**.
+From that one header line, the compiler writes all of this for you:
+
+| You write | Java generates |
+|---|---|
+| `String sku` in the header | a `private final String sku` field |
+| the list of fields | a constructor taking all of them: `new ProductResponse(id, sku, …)` |
+| | accessor methods named after the fields: `sku()`, `price()` (**not** `getSku()`) |
+| | `equals()` and `hashCode()` comparing every field |
+| | `toString()`, e.g. `ProductResponse[id=1, sku=SHO-RUN-001, …]` |
+
+Without a record, the same thing would be a ~60-line class with fields, a constructor, 7 getters, `equals`,
+`hashCode` and `toString`.
+
+### Rules of records
+
+- **Immutable.** Fields are `final`, and there are no setters.
+- **Implicitly `final`.** Nothing can extend a record, and a record can't extend a class. It *can* implement
+  interfaces.
+- **You can add things.** StockFlow uses all three:
+  - static methods: `ProductResponse.from(...)` converts an entity into a DTO
+  - extra constructors: `ApiError(int, String, String)` fills in the timestamp for you
+  - a **compact constructor** to check or clean the inputs: `SeedProperties` turns `null` into an empty list and
+    makes a copy that can't be changed
+- **Annotations work** on the fields. That's how validation such as `@NotBlank @Email String email` in
+  `LoginRequest` works, and how Jackson knows the JSON field names.
+
+### Why records for DTOs but not for entities
+
+JPA (Hibernate) needs three things from an entity:
+
+- a no-argument constructor
+- fields it can change
+- a class that isn't `final`, so it can create proxy subclasses for lazy loading
+
+Records offer none of these, so `Product`, `Order` and the other entities stay regular classes.
+
+DTOs are created once, turned into JSON and thrown away, which is exactly what records are good at. Because they're
+immutable, they can't change data by accident, and they can only contain the fields listed in the header. That's
+why a password hash can never slip into a response.
