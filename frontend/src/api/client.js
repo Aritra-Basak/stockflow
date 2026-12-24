@@ -60,6 +60,12 @@ export const api = {
   updateProduct: (id, product) => request(`/products/${id}`, { method: 'PUT', body: product }),
   deleteProduct: (id) => request(`/products/${id}`, { method: 'DELETE' }),
 
+  // Holds: units kept for you for a few minutes while you build an order (like seats in a ticket booking)
+  getHolds: () => request('/reservations'),
+  holdProduct: (productId, quantity) => request('/reservations', { method: 'POST', body: { productId, quantity } }),
+  releaseHold: (productId) => request(`/reservations/${productId}`, { method: 'DELETE' }),
+  releaseAllHolds: () => request('/reservations', { method: 'DELETE' }),
+
   // Orders
   getOrders: () => request('/orders'),
   placeOrder: (items) => request('/orders', { method: 'POST', body: { items } }),

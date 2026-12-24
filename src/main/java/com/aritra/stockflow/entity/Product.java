@@ -77,4 +77,5 @@ public class Product {
     public String getCategory() { return category; }
     public BigDecimal getPrice() { return price; }
     public int getStockQuantity() { return stockQuantity; }
+    public Long getVersion() { return version; }
 }

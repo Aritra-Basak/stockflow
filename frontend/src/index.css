@@ -872,6 +872,37 @@ a:hover {
   font-weight: 500;
 }
 
+/* ---------- Hold timer in the new-order dialog ---------- */
+.hold-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 12px 16px;
+  border: 1px solid rgba(212, 255, 0, 0.35);
+  border-radius: 10px;
+  background: rgba(212, 255, 0, 0.06);
+}
+
+.hold-timer {
+  font-family: var(--font-display);
+  font-size: 28px;
+  font-weight: 600;
+  line-height: 1;
+  color: var(--color-accent);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Last minute: switch to the warning colour */
+.hold-banner-urgent {
+  border-color: rgba(255, 176, 32, 0.45);
+  background: var(--color-warn-soft);
+}
+
+.hold-banner-urgent .hold-timer {
+  color: var(--color-warn);
+}
+
 /* ---------- Toast ---------- */
 .toast {
   position: fixed;

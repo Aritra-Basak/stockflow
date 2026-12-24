@@ -16,7 +16,7 @@ This guide focuses on the *why* and *how* behind them.
 4. [Who can do what](#4-who-can-do-what)
 5. [The data model](#5-the-data-model)
 6. [How everything happens, step by step](#6-how-everything-happens-step-by-step)
-7. [Race conditions: what they are and how StockFlow handles them](#7-race-conditions-what-they-are-and-how-stockflow-handles-them)
+7. [Race conditions and holds: who gets the last unit?](#7-race-conditions-and-holds-who-gets-the-last-unit)
 8. [Test cases and how they are handled](#8-test-cases-and-how-they-are-handled)
 9. [Where to change things](#9-where-to-change-things)
 10. [Java records: how the DTOs are written](#10-java-records-how-the-dtos-are-written)
@@ -35,6 +35,8 @@ Behind those screens the application makes sure that:
 
 - stock goes **down** when an order is placed and comes **back** when it is cancelled,
 - nobody can buy more units than exist, **even when several people order at the same instant**,
+- adding a product to an order **holds its units for 5 minutes**, like seats in a cinema booking, so nobody else can
+  buy them while the customer finishes the order,
 - customers can only ever see **their own** orders,
 - every error comes back as a clear, consistent message.
 
@@ -109,7 +111,10 @@ and `web` (lets the React router handle page refreshes).
 | **Entity** | A Java class stored in the database (`User`, `Product`, `Order`, `OrderItem`). |
 | **DTO** | Data Transfer Object: the shape of JSON sent and received (e.g. `OrderRequest`, `OrderResponse`). Written as Java **records**, see [section 10](#10-java-records-how-the-dtos-are-written). |
 | **Transaction** | A group of database changes that either **all** happen or **none** do. |
-| **Optimistic locking** | A way to detect two requests changing the same row at once. See [section 7](#7-race-conditions-what-they-are-and-how-stockflow-handles-them). |
+| **Hold** (reservation) | Units set aside for one customer for 5 minutes while they build an order, like seats held during ticket booking. Stored in the `reservations` table. See [section 7](#7-race-conditions-and-holds-who-gets-the-last-unit). |
+| **Available / on hold** | `stockQuantity` is what anyone can buy or hold right now. `heldQuantity` is what sits in customers' carts and returns to stock if their holds expire. |
+| **Row lock** | `SELECT ... FOR UPDATE` on a product row. A second request for the same product waits until the first finishes, so requests are served one at a time. |
+| **Optimistic locking** | The `@Version` check on `Product`, kept as a safety net and used to refuse stale admin edits. |
 | **Seeder** | `DataSeeder`, which fills the empty database with demo data every time the app starts. |
 
 ---
@@ -124,6 +129,7 @@ created by the seeder.
 | Register / log in | ✅ | ✅ | `SecurityConfig` (public URLs) |
 | View and search products | ✅ | ✅ | `SecurityConfig` (any logged-in user) |
 | Create, edit, delete products | ❌ `403` | ✅ | `@PreAuthorize("hasRole('ADMIN')")` in `ProductController` |
+| Hold units / release own holds | ✅ | ✅ | any logged-in user (`ReservationService`) |
 | Place an order | ✅ | ✅ | any logged-in user |
 | See orders | own only | all | `OrderService.getOrders` |
 | Open one order | own only (others give `404`) | any | `OrderService.findVisibleOrder` |
@@ -143,7 +149,7 @@ created by the seeder.
 | Customer | `racer3@stockflow.com` | `Racer3@123` | `application.properties` |
 
 The three "racer" accounts exist so you can test several customers ordering at the same time
-(see [section 7](#7-race-conditions-what-they-are-and-how-stockflow-handles-them)).
+(see [section 7](#7-race-conditions-and-holds-who-gets-the-last-unit)).
 
 ---
 
@@ -154,6 +160,8 @@ erDiagram
     USERS ||--o{ ORDERS : places
     ORDERS ||--|{ ORDER_ITEMS : contains
     PRODUCTS ||--o{ ORDER_ITEMS : "appears in"
+    USERS ||--o{ RESERVATIONS : holds
+    PRODUCTS ||--o{ RESERVATIONS : "held in"
 
     USERS {
         bigint id PK
@@ -185,6 +193,13 @@ erDiagram
         int quantity
         decimal unit_price "price when ordered"
     }
+    RESERVATIONS {
+        bigint id PK
+        bigint customer_id FK
+        bigint product_id FK
+        int quantity
+        timestamp expires_at "shared cart timer"
+    }
 ```
 
 Design decisions worth knowing:
@@ -197,7 +212,12 @@ Design decisions worth knowing:
   original totals.
 - **Products that appear in an order cannot be deleted**, otherwise old orders would point at nothing. Set the
   stock to 0 instead.
-- **`Product.version`** is managed by Hibernate. You never set it yourself; it powers the race-condition protection.
+- **`Product.stock_quantity` is the stock still free.** Held units are taken out of it as soon as they are held
+  and live in `reservations` until they are ordered or given back. Physical stock = `stock_quantity` + held units.
+- **One hold per customer and product** (unique `customer_id, product_id`). Adding more of the same product
+  increases it.
+- **`Product.version`** is managed by Hibernate. You never set it yourself. It is a safety net behind the row locks
+  and lets the admin form refuse stale edits.
 - **The table is `orders`, not `order`**, because `ORDER` is a reserved SQL word.
 - **The database is in memory** (`jdbc:h2:mem:stockflow`), so it starts empty and is re-seeded on every restart.
   Browse it at `http://localhost:8080/h2-console` (user `sa`, empty password).
@@ -261,24 +281,30 @@ Things to notice:
 
 ### 6.3 Placing an order
 
+In the UI an order is built from **holds** (see [section 7](#7-race-conditions-and-holds-who-gets-the-last-unit)):
+every **Add** in the New order dialog calls `POST /api/reservations`, and **Place order** then calls
+`POST /api/orders` with the held lines. The API also accepts an order without holds (Swagger, `curl`); the
+units are then taken from free stock, first come, first served.
+
 `POST /api/orders` with `{ "items": [ { "productId": 1, "quantity": 2 } ] }`:
 
 1. **Validation** (`OrderRequest`, `OrderItemRequest`): at least one item; each item needs a `productId` and a
    `quantity` between 1 and 100. A failure returns `400` with `fieldErrors`.
 2. **`OrderService.placeOrder` starts a transaction** (`@Transactional`).
-3. **Duplicate lines are merged.** Ordering product 1 twice with quantity 2 becomes one line with quantity 4.
-4. For every product:
-   - load it (`404` if it does not exist),
-   - check `stockQuantity >= quantity`, otherwise throw `BusinessException` →
-     `400 "Not enough stock for X. Requested 5, available 2."`,
-   - `product.removeStock(quantity)`,
-   - `order.addItem(...)`, which copies the current price into the line and updates the order total.
-5. `orderRepository.saveAndFlush(order)` writes everything **immediately**, which is the moment a concurrent
-   change to the same product is detected (see [section 7](#7-race-conditions-what-they-are-and-how-stockflow-handles-them)).
-6. The transaction commits and the API returns `201 Created` with the order as JSON.
+3. **Duplicate lines are merged.** Ordering product 1 twice with quantity 2 becomes one line with quantity 4
+   (at most 100 per product).
+4. **Every product in the order is locked** (`ProductLocks.lockAll`, lowest id first). If another request is
+   changing one of them, this one waits its turn.
+5. For every product:
+   - the customer's own hold on it counts as available to them: `free stock + held ≥ quantity`, otherwise
+     `400 "Not enough stock for X. Requested 5, available 2."` (plus how many units other customers hold),
+   - the held units go back and the ordered units leave: `addStock(held)`, `removeStock(quantity)`,
+   - the hold is deleted, and `order.addItem(...)` copies the current price into the line.
+6. `saveAndFlush` writes everything, the transaction commits, the locks are released and the API returns
+   `201 Created`.
 
-**If anything fails at any step, the whole transaction rolls back.** For example, if item 1 had enough stock but
-item 2 does not, item 1's stock is restored as if nothing happened.
+**If anything fails at any step, the whole transaction rolls back**, holds included. If item 1 had enough stock but
+item 2 does not, item 1's stock and hold are back as if nothing happened.
 
 ### 6.4 The order lifecycle
 
@@ -331,12 +357,13 @@ same JSON shape (`ApiError`), so the UI can always display `message` and, for fo
 |---|---|---|
 | `MethodArgumentNotValidException` (bad input) | 400 | "Please correct the highlighted fields" + `fieldErrors` |
 | `HttpMessageNotReadableException` (broken JSON) | 400 | "Request body is missing or is not valid JSON" |
-| `BusinessException` (rule broken) | 400 | "Not enough stock for Flex Trainer. Requested 9, available 6." |
+| `BusinessException` (rule broken) | 400 | "Not enough stock for Flex Trainer. Requested 9, available 6. 2 more are on hold for other customers and may become available within 5 minutes." |
 | `AuthenticationException` (wrong password) | 401 | "Invalid email or password" |
 | No / invalid token (from `SecurityConfig`) | 401 | "Please log in to continue" |
 | `AccessDeniedException` (wrong role) | 403 | "You do not have permission to perform this action" |
 | `NotFoundException` | 404 | "Order 42 not found" |
-| `ObjectOptimisticLockingFailureException` | 409 | "Stock was updated by another request. Please try again." |
+| `ConflictException` (stale admin edit) | 409 | "Flex Trainer changed while you were editing it ... Reload it and try again." |
+| `ConcurrencyFailureException` (rare: lock wait timed out) | 409 | "Stock was updated by another request. Please try again." |
 | Anything unexpected | 500 | "Something went wrong. Please try again later." (details go to the log only) |
 
 ### 6.8 How the UI works
@@ -348,6 +375,10 @@ same JSON shape (`ApiError`), so the UI can always display `message` and, for fo
   the page inside `Layout` (sidebar + top bar) or redirects to `/login`.
 - **Talking to the API.** Pages call functions like `api.getOrders()` from `client.js`; they never use `fetch`
   directly. Errors arrive as normal JS `Error` objects whose `message` comes from the server.
+- **Holds in the New order dialog.** **Add** holds the units on the server and starts a countdown banner (it turns
+  orange in the last minute). **Remove** and **Cancel**/closing release them. When the timer reaches 0 the dialog
+  releases what is left and says so. Reopening the dialog restores holds that are still running. Sold-out products
+  are disabled in the list and say whether they are "on hold for other customers" (may come back) or "out of stock".
 - **Feedback.** Successful actions show a toast (`useToast()`); failures show an `alert-error` box with the server's
   message.
 - **New-order alerts (admin).** `NewOrdersContext` asks for `/api/orders` every 15 s while the tab is visible.
@@ -362,7 +393,7 @@ same JSON shape (`ApiError`), so the UI can always display `message` and, for fo
 
 ---
 
-## 7. Race conditions: what they are and how StockFlow handles them
+## 7. Race conditions and holds: who gets the last unit?
 
 ### The problem
 
@@ -378,35 +409,90 @@ Two customers want the **last** unit of a product at the same moment:
 Both orders succeed, but only one unit existed: the shop has **oversold**. Each request was correct on its own;
 the bug only appears when they overlap.
 
-### The solution: optimistic locking
+### The rule: first come, first served, decided by the server
 
-`Product` has a `@Version` column. Hibernate adds a check to every update:
+Who clicked first in the browser cannot be known fairly (networks add random delay). StockFlow lets **the server**
+decide: **the request that gets the product's row lock first wins**, and everyone else is served after it, against
+the stock it left behind.
+
+Every change to a product's stock first runs
 
 ```sql
-UPDATE products SET stock_quantity = 0, version = 8 WHERE id = 10 AND version = 7
+SELECT * FROM products WHERE id = 10 FOR UPDATE
 ```
 
-- Customer A's update finds `version = 7`, succeeds and bumps it to 8.
-- Customer B's update still says `WHERE version = 7`, matches **zero rows**, and Hibernate throws an
-  optimistic-locking exception.
-- B's transaction rolls back (no order, no stock change), and `GlobalExceptionHandler` returns
-  **`409 Conflict` "Stock was updated by another request. Please try again."**
+(`ProductRepository.findByIdForUpdate`, used through `ProductLocks`). The row stays locked until the transaction
+ends. A second request for the same product **waits** at that line, then reads the up-to-date stock:
 
-It is called *optimistic* because nothing is locked while reading. The app assumes conflicts are rare and only
-checks at write time. `saveAndFlush` in `placeOrder` makes that check happen inside the service call.
+| Time | Customer A | Customer B |
+|---|---|---|
+| t1 | locks product, reads stock = 1 ✅ | |
+| t2 | | asks for the lock: **waits** |
+| t3 | stock = 0, commits, lock released | |
+| t4 | | gets the lock, reads stock = **0** → `400 "Not enough stock"` |
+
+Holds, orders, cancellations, the expiry job and admin edits all take this lock, so there is exactly one rule for
+every stock change. When one request needs several products they are locked lowest id first, so two requests can
+never each hold a lock the other is waiting for (no deadlocks). If a request ever waits longer than 10 s
+(`LOCK_TIMEOUT` in the JDBC URL) it gets `409` and can simply retry.
+
+> **Before this change** StockFlow used only optimistic locking (`@Version`): both requests ran, and the second one
+> failed at write time with `409 "please retry"`. That also prevented overselling, but it rejected buyers even when
+> stock was left (3 buyers, 2 units: often only 1 succeeded). With row locks, 3 buyers and 2 units means exactly
+> 2 orders and 1 clear "not enough stock". `@Version` is still there as a safety net.
+
+### Holds: deciding at "Add", like booking cinema seats
+
+Finding out at **Place order** that the item sold out a second ago is frustrating. Ticket sites decide earlier:
+when you **select** seats they are held for you for a few minutes, and other people see them as taken.
+StockFlow does the same with products (`ReservationService`):
+
+```mermaid
+sequenceDiagram
+    actor A as Customer A
+    actor B as Customer B
+    participant S as StockFlow
+    A->>S: Add 2 × Water Bottle (POST /api/reservations)
+    S-->>A: held for you, 5:00 timer (stock 2 → 0)
+    B->>S: Add 2 × Water Bottle
+    S-->>B: 400 "available 0. 2 more are on hold for other customers and may become available within 5 minutes."
+    alt A places the order in time
+        A->>S: Place order (POST /api/orders)
+        S-->>A: 201, the hold becomes the order
+    else A closes the dialog, or the timer runs out
+        S->>S: units go back into stock (2)
+        B->>S: Add 2 × Water Bottle
+        S-->>B: held for you
+    end
+```
+
+| Rule | How |
+|---|---|
+| Holding takes units out of stock at once | `hold()` checks `stockQuantity ≥ quantity` under the row lock, then `removeStock` |
+| Others see the units as gone | Products show **Available** (`stockQuantity`) and **on hold** (`heldQuantity`) |
+| One timer per cart | The first hold starts it (`app.reservation.hold-time`, default 5 min). Adding more products does not extend it, so nobody can keep units away from others forever |
+| Ordering uses the hold | `placeOrder` counts the customer's own held units as available to them, then deletes the hold |
+| Giving units back | **Remove** (`DELETE /api/reservations/{productId}`), **Cancel**/closing the dialog (`DELETE /api/reservations`) |
+| Expiry | `ReservationExpiryJob` runs every 5 s and calls `releaseExpired`, which locks each product and checks the hold again. A customer ordering at the very moment their hold expires either gets the units or finds them released, never both |
+| Admin edits | The form sends the product `version` it was opened with. If a hold or order changed the stock since, the save is refused with `409`, so the admin cannot put held units back on sale by accident |
+| Deleting a product | Refused while customers hold it |
+
+**Answering the question "who gets it?"** If two customers want the same last units, **the first one whose Add
+reaches the server gets the hold** and has 5 minutes to order. The other is told immediately that the units are on
+hold and when they may come back. If the first customer orders, the second never gets them; if they give up or run
+out of time, the units return and the next request wins them.
 
 ### What to expect when you test it
 
-- Stock **never goes below zero**, and the number of successful orders always equals the units that left stock.
-- **Some buyers can get `409` even if stock would have been enough.** If 3 people each order 1 of 2 units at the
-  exact same instant, usually only one succeeds on the first try and the others are asked to retry. That is the
-  trade-off of optimistic locking: correctness first, retry on conflict. Retrying the request works normally.
-- Orders that are not simultaneous are unaffected. They each see the latest stock.
+- Stock **never goes below zero**, and held units + ordered units always add up to the starting stock.
+- With N units and more than N simultaneous one-unit requests, **exactly N succeed**; the rest get `400`.
+- A customer holding units can always order them while the timer runs, however busy the product is.
 
 ### Try it yourself (PowerShell, app running on port 8080)
 
-This script creates a product with **2 units**, then makes `racer1`, `racer2` and `racer3` each order 1 unit at the
-same moment:
+This script creates a product with **2 units**, then makes `racer1`, `racer2` and `racer3` each **hold** 1 unit at the
+same moment (exactly what pressing **Add** in the UI does). Change `reservations` to `orders` and the body to
+`@{ items = @(@{ productId = $productId; quantity = 1 }) }` to race straight orders instead; the outcome is the same.
 
 ```powershell
 $base = 'http://localhost:8080/api'
@@ -418,17 +504,17 @@ $product = Invoke-RestMethod -Method Post "$base/products" -Headers @{ Authoriza
   -Body (@{ sku = "RACE-$(Get-Random)"; name = 'Race Test Item'; category = 'Test'; price = 100; stockQuantity = 2 } | ConvertTo-Json)
 "Created product $($product.id) with stock $($product.stockQuantity)"
 
-# Three customers each try to buy 1 unit at the same moment
+# Three customers each try to hold 1 unit at the same moment
 $startAt = (Get-Date).AddSeconds(5)
 $jobs = 1..3 | ForEach-Object {
   Start-Job -ArgumentList $base, "racer$_@stockflow.com", "Racer$_@123", $product.id, $startAt -ScriptBlock {
     param($base, $email, $password, $productId, $startAt)
     $token = (Invoke-RestMethod -Method Post "$base/auth/login" -ContentType 'application/json' -Body (@{ email = $email; password = $password } | ConvertTo-Json)).token
-    $body = @{ items = @(@{ productId = $productId; quantity = 1 }) } | ConvertTo-Json -Depth 3
+    $body = @{ productId = $productId; quantity = 1 } | ConvertTo-Json
     while ((Get-Date) -lt $startAt) { Start-Sleep -Milliseconds 5 }   # wait so all three fire together
     try {
-      $order = Invoke-RestMethod -Method Post "$base/orders" -Headers @{ Authorization = "Bearer $token" } -ContentType 'application/json' -Body $body
-      "$email -> 201 order #$($order.id)"
+      $cart = Invoke-RestMethod -Method Post "$base/reservations" -Headers @{ Authorization = "Bearer $token" } -ContentType 'application/json' -Body $body
+      "$email -> 200 held, $($cart.expiresInSeconds) s to order"
     } catch {
       $response = $_.Exception.Response
       $message = (New-Object IO.StreamReader($response.GetResponseStream())).ReadToEnd() | ConvertFrom-Json
@@ -439,25 +525,26 @@ $jobs = 1..3 | ForEach-Object {
 $jobs | Wait-Job | Receive-Job; $jobs | Remove-Job
 
 $final = Invoke-RestMethod "$base/products/$($product.id)" -Headers @{ Authorization = "Bearer $adminToken" }
-"Stock left: $($final.stockQuantity)"
+"Available: $($final.stockQuantity), on hold: $($final.heldQuantity)"
 ```
 
 A typical result:
 
 ```
 Created product 14 with stock 2
-racer1@stockflow.com -> 409 Stock was updated by another request. Please try again.
-racer2@stockflow.com -> 201 order #7
-racer3@stockflow.com -> 409 Stock was updated by another request. Please try again.
-Stock left: 1
+racer1@stockflow.com -> 200 held, 300 s to order
+racer3@stockflow.com -> 400 Not enough stock for Race Test Item. Requested 1, available 0. 2 more are on hold for other customers and may become available within 5 minutes.
+racer2@stockflow.com -> 200 held, 300 s to order
+Available: 0, on hold: 2
 ```
 
-Which racer wins changes from run to run. What never changes: **successful orders + stock left = 2**. Log in as
-the admin afterwards and the winning order appears highlighted as **NEW** on the Orders page.
+Which racers win changes from run to run. What never changes: **exactly 2 succeed**. Wait 5 minutes (or restart
+with `--app.reservation.hold-time=20s` to see it sooner) and the product shows 2 available again.
 
-**Through the UI instead:** open three browser profiles or private windows, log in as `racer1`, `racer2` and
-`racer3`, add the same low-stock product (e.g. *Insulated Water Bottle*) to a new order in each, and press
-**Place order** in all three as quickly as you can.
+**Through the UI instead:** open two browser profiles or private windows, log in as `racer1` and `racer2`, open
+**New order** in both, pick the same low-stock product (e.g. *Insulated Water Bottle*, 4 units) with quantity 4 and
+press **Add** in both. One gets the countdown banner; the other gets the "on hold for other customers" message.
+Close the winner's dialog and the loser can add the units straight away.
 
 ---
 
@@ -473,7 +560,7 @@ All automated tests are in `src/test/java/com/aritra/stockflow/StockFlowApiTests
 | Calling the API | `MockMvc` sends real HTTP-style requests through the full filter chain (JWT filter, security rules, validation, exception handler) without opening a network port. |
 | Logging in | The `login(email, password)` helper calls `POST /api/auth/login` and returns the token, which tests send as `Authorization: Bearer ...`. |
 | Checking results | `status().isXxx()` and `jsonPath(...)` check the response; `productRepository` reads stock straight from the database. |
-| Isolation | All tests share one application and one database, and nothing is rolled back between them. Each test therefore **creates its own product with a unique SKU** (`T-ORDER`, `T-LIMIT`, `T-RACE`), so tests can run in any order without affecting each other. |
+| Isolation | All tests share one application and one database, and nothing is rolled back between them. Each test therefore **creates its own product with a unique SKU** (`T-ORDER`, `T-LIMIT`, `T-RACE`, `T-HOLD`, ...) and releases any holds it makes, so tests can run in any order without affecting each other. |
 | Frameworks | JUnit 5, Spring Boot Test, MockMvc, AssertJ, JsonPath |
 
 ### 8.2 The test cases
@@ -487,7 +574,11 @@ All automated tests are in `src/test/java/com/aritra/stockflow/StockFlowApiTests
 | 5 | `placingAndCancellingAnOrderUpdatesStock` | Product with stock 10; customer orders 3, then cancels | Order `201`, status `PLACED`, total 300.00, stock **7**; after cancel status `CANCELLED`, stock back to **10** | Stock goes down on order and comes back on cancel; totals are correct |
 | 6 | `orderingMoreThanAvailableIsRejected` | Product with stock 2; customer orders 5 | `400`, stock still **2** | No overselling; a failed order changes nothing |
 | 7 | `customersCannotSeeOtherCustomersOrders` | A newly registered customer → `GET /api/orders/1` (seeded order of the demo customer) | `404` | Privacy: customers cannot read others' orders, and the `404` does not reveal that the order exists |
-| 8 | `concurrentOrdersNeverOversell` | Product with stock 5; **12 threads** each order 1 unit at the same time | Stock never below 0, and successful orders = units that left stock | Race-condition safety (optimistic locking) |
+| 8 | `concurrentOrdersAreServedFirstComeFirstServed` | Product with stock 5; **12 threads** each order 1 unit at the same time | **Exactly 5** orders succeed, stock **0** | Race-condition safety: row locks serve one request at a time |
+| 9 | `heldUnitsCannotBeBoughtByAnotherCustomer` | Stock 2; `racer1` holds 2, then `racer2` tries to hold 1 and to order 1; then `racer1` orders 2 | Hold `200` with a ~300 s timer, stock 0; `racer2` gets `400` "2 more are on hold" both times; `racer1`'s order `201`, cart empty | Held units belong to the holder only |
+| 10 | `releasedAndExpiredHoldsReturnTheirUnits` | Stock 10; hold 3 and remove it; hold 4 and run `releaseExpired` as if 6 minutes had passed | Stock 7 → 10, then 6 → 10; cart empty | Units always come back from a hold |
+| 11 | `concurrentHoldsNeverHoldMoreThanTheStock` | Stock 5; **12 threads** (3 racers) each hold 1 unit at once | **Exactly 5** holds succeed, stock 0, 5 units held; after `releaseAll` stock back to 5 | Holds are race-safe too |
+| 12 | `staleProductEditIsRejected` | Admin reads version, a customer holds 4 units, admin saves the old form | `409`, stock stays 6 (not reset to 10) | Admin edits cannot put held units back on sale |
 
 ### 8.3 How each test is resolved
 
@@ -548,8 +639,8 @@ What happens inside the application, step by step, to give each expected result.
 
 1. `OrderService.placeOrder` checks the stock before changing it:
    ```java
-   if (product.getStockQuantity() < quantity) {
-       throw new BusinessException("Not enough stock for %s. Requested %d, available %d." ...);
+   if (product.getStockQuantity() + held < quantity) {   // held = this customer's own hold, 0 here
+       throw new BusinessException(reservationService.notAvailableMessage(product, quantity, heldByOthers));
    }
    ```
 2. `GlobalExceptionHandler.handleBusiness` returns `400` with that message, which the UI shows to the user.
@@ -568,37 +659,34 @@ What happens inside the application, step by step, to give each expected result.
 3. The answer is deliberately `404`, not `403`. A `403` would say "this order exists, but it isn't yours", which
    lets someone discover valid order ids. A `404` reveals nothing.
 
-**Test 8: `concurrentOrdersNeverOversell` → no overselling**
+**Test 8: `concurrentOrdersAreServedFirstComeFirstServed` → exactly 5 orders**
 
-1. Every product update runs as `UPDATE … WHERE id = ? AND version = ?` because of `@Version` on `Product`.
-2. When two threads change the same product, the second update matches zero rows, Hibernate throws
-   `ObjectOptimisticLockingFailureException`, and that thread's whole transaction rolls back. Over HTTP this would
-   be `409 Conflict`.
-3. `saveAndFlush` makes the clash happen inside `placeOrder`, while the transaction can still be rolled back.
-4. Threads that run after stock reaches 0 fail the normal stock check (`BusinessException`).
+1. Every thread's `placeOrder` starts with `ProductLocks.lockAll`, i.e. `SELECT ... FOR UPDATE` on the product.
+2. The first thread gets the lock; the other eleven wait at that line.
+3. Each thread, when its turn comes, reads the stock the previous one committed. Threads 1 to 5 find a unit and
+   take it; threads 6 to 12 find 0 and fail the normal stock check (`BusinessException`, `400` over HTTP).
+4. Nothing is rejected while stock remains, so the test can demand exactly 5 successes.
 
-The full explanation is in [section 7](#7-race-conditions-what-they-are-and-how-stockflow-handles-them), and the
-test itself is examined in [8.4](#84-a-closer-look-at-the-concurrency-test-8).
+**Tests 9 to 12** follow the same pattern for holds: `hold()`, `release()`, `releaseExpired()` and `updateProduct()`
+all lock the product first, so they see each other's changes in order. Section 7 explains the rules they check.
 
-### 8.4 A closer look at the concurrency test (#8)
+The full explanation is in [section 7](#7-race-conditions-and-holds-who-gets-the-last-unit), and the
+test itself is examined in [8.4](#84-a-closer-look-at-the-concurrency-tests-8-and-11).
+
+### 8.4 A closer look at the concurrency tests (#8 and #11)
 
 ```java
-int stock = 5;
-int buyers = 12;
-// ...12 threads call orderService.placeOrder(customer, 1 unit) at the same time...
-int remaining = stockOf(product);
-assertThat(remaining).isGreaterThanOrEqualTo(0);
-assertThat(successfulOrders).isEqualTo(stock - remaining);
+int successfulOrders = runAtOnce(buyers, () -> orderService.placeOrder(DataSeeder.CUSTOMER_EMAIL, oneUnit));
+assertThat(successfulOrders).isEqualTo(stock);
+assertThat(stockOf(product)).isZero();
 ```
 
-- It calls `OrderService` directly from a thread pool instead of going through MockMvc, so the requests really
-  overlap.
-- Failed attempts are **expected**: they fail with "not enough stock" (`BusinessException`) or a version conflict
-  (optimistic-locking exception). The test counts them but does not fail on them.
-- It deliberately does **not** assert that exactly 5 orders succeed. Because of optimistic locking, some buyers can
-  be rejected with a conflict while stock remains (see [section 7](#what-to-expect-when-you-test-it)). The invariant
-  that matters is the second assertion: **every successful order is matched by exactly one unit leaving stock, and
-  stock never goes negative.**
+- `runAtOnce` starts every task on its own thread and holds them behind a `CountDownLatch`, so they really start
+  together. It counts the tasks that finish without an exception.
+- The services are called directly instead of through MockMvc, so the requests really overlap.
+- Failed attempts are **expected**: they fail with "not enough stock". The test counts them but does not fail on them.
+- Because the row lock makes requests wait instead of fail, the test can assert the exact number of winners. With
+  the old optimistic locking only "no overselling" could be asserted (see the note in section 7).
 
 ### 8.5 Running the tests
 
@@ -608,7 +696,7 @@ assertThat(successfulOrders).isEqualTo(stock - remaining);
 
 # One test class or one test method
 .\mvnw.cmd test -DskipFrontend=true -Dtest=StockFlowApiTests
-.\mvnw.cmd test -DskipFrontend=true -Dtest=StockFlowApiTests#concurrentOrdersNeverOversell
+.\mvnw.cmd test -DskipFrontend=true -Dtest=StockFlowApiTests#concurrentOrdersAreServedFirstComeFirstServed
 ```
 
 `.\mvnw.cmd clean package` also runs every test before building the jar. A failing test stops the build.
@@ -634,6 +722,9 @@ dynamically" are harmless.
 | Order | `items` | at least one item |
 | | `items[].productId` | required, must exist (`404` otherwise) |
 | | `items[].quantity` | 1 to 100, and not more than the stock available |
+| | `version` (update, optional) | must match the product's current version, otherwise `409` |
+| Hold | `productId` | required, must exist (`404` otherwise) |
+| | `quantity` | 1 to 100, not more than the units free right now, at most 100 held per product |
 | Order status | `status` | required, must be a valid move (see [6.4](#64-the-order-lifecycle)) |
 
 ### 8.7 Manual test checklist
@@ -654,11 +745,18 @@ Use this after a change to check the main flows by hand (start the jar, open htt
 | M10 | Open the highlighted order, then use **Mark all as seen** | Highlight and count clear and stay cleared after reloading the page |
 | M11 | Run the script in [section 7](#try-it-yourself-powershell-app-running-on-port-8080) | Successful orders + stock left = starting stock |
 | M12 | Refresh the browser on `/orders` | The Orders page reloads (no 404) |
+| M13 | As customer, open **New order** and add a product | Countdown banner starts at 5:00; the Products page shows the units as *on hold* |
+| M14 | In a second window as another customer, add the same last units | Error "... are on hold for other customers ..."; the product is disabled in the list |
+| M15 | Close the first customer's dialog | The second customer can add the units straight away |
+| M16 | Start the app with `--app.reservation.hold-time=20s`, add a product and wait | At 0:00 the dialog says the hold expired; stock is back |
+| M17 | As admin, open **Edit** on a product, hold some of it as a customer, then save | Error "... changed while you were editing it ..."; reopening the form shows the new stock |
 
 ### 8.8 Not covered by automated tests yet
 
 Good candidates for new tests:
 
+- Two customers ordering *different* products in opposite order at once (lock ordering)
+- The shared cart timer (a second hold does not extend the first)
 - Invalid status moves (e.g. `DELIVERED → SHIPPED`) and customers calling `PATCH /status`
 - Product validation errors and the duplicate-SKU rule
 - Registering with an email that already exists
@@ -679,6 +777,8 @@ When adding a backend test, follow the existing pattern: create your own data wi
 |---|---|
 | Add or change a test customer | `app.seed.test-customers[n].*` in `application.properties` (restart the app) |
 | Change the low-stock threshold | `Product.LOW_STOCK_THRESHOLD` |
+| Change how long units are held | `app.reservation.hold-time` in `application.properties` (e.g. `10m`, `90s`) |
+| Change how often expired holds are released | `app.reservation.cleanup-interval-ms` |
 | Change how often admins check for new orders | `POLL_INTERVAL_MS` in `frontend/src/orders/NewOrdersContext.jsx` |
 | Change the token lifetime or secret | `app.jwt.expiration-minutes`, `JWT_SECRET` environment variable |
 | Keep data after a restart | Use a file-based H2 URL (see the README's *Configuration* section) |

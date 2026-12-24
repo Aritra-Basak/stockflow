@@ -26,6 +26,8 @@ export default function ProductFormModal({ product, categories, onClose, onSaved
       category: form.category,
       price: Number(form.price),
       stockQuantity: Number(form.stockQuantity),
+      // The server refuses the save if orders or holds changed the product since this form was opened
+      version: isEdit ? product.version : undefined,
     };
 
     try {
@@ -88,9 +90,12 @@ export default function ProductFormModal({ product, categories, onClose, onSaved
             {fieldError('price')}
           </label>
           <label className="field">
-            <span>Units in stock</span>
+            <span>Units available</span>
             <input name="stockQuantity" type="number" min="0" step="1" value={form.stockQuantity} onChange={handleChange} required />
             {fieldError('stockQuantity')}
+            {product?.heldQuantity > 0 && (
+              <small className="hint">Not counting {product.heldQuantity} on hold in customers' carts</small>
+            )}
           </label>
         </div>
       </form>

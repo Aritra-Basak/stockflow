@@ -22,9 +22,10 @@ Maven builds both into **one runnable jar**, so the whole application starts wit
 5. [API reference](#api-reference)
 6. [Project structure](#project-structure)
 7. [How a request flows through the app](#how-a-request-flows-through-the-app)
-8. [Challenges and how they were solved](#challenges-and-how-they-were-solved)
-9. [Configuration](#configuration)
-10. [Ideas for next steps](#ideas-for-next-steps)
+8. [Edge case: two customers want the same last units](#edge-case-two-customers-want-the-same-last-units)
+9. [Challenges and how they were solved](#challenges-and-how-they-were-solved)
+10. [Configuration](#configuration)
+11. [Ideas for next steps](#ideas-for-next-steps)
 
 ---
 
@@ -35,7 +36,8 @@ Maven builds both into **one runnable jar**, so the whole application starts wit
 | **Authentication** | Register, log in, JWT-based stateless sessions, passwords stored as BCrypt hashes |
 | **Roles** | `ADMIN` manages products and order status, `CUSTOMER` places and cancels their own orders |
 | **Products** | List and search (name or SKU), create, edit and delete (admin), low-stock flag below 10 units |
-| **Orders** | Multi-item orders, stock checked and reduced in one transaction, price captured at order time |
+| **Holds (ticket-booking style)** | Adding a product to an order holds its units for 5 minutes with a countdown, like cinema seats. Others cannot buy them meanwhile; they return to stock if the customer removes them, closes the dialog or runs out of time |
+| **Orders** | Multi-item orders, stock checked and reduced in one transaction, price captured at order time, first come, first served when buyers collide |
 | **Order lifecycle** | `PLACED → SHIPPED → DELIVERED`, or `PLACED → CANCELLED` (stock is returned) |
 | **Dashboard** | Product count, low-stock count, orders, order value, recent orders and low-stock list |
 | **New-order alerts** | Admins see orders placed since they last looked highlighted with a **NEW** tag, a count on the Orders menu and a toast (the list refreshes every 15 s). Opening an order or **Mark all as seen** clears it |
@@ -149,7 +151,8 @@ mvnw.cmd test -DskipFrontend=true
 ```
 
 The tests start the whole application and check login, role permissions, stock changes on order and cancel,
-privacy of other customers' orders, and that concurrent orders never oversell.
+privacy of other customers' orders, holds (blocking other buyers, release, expiry), stale admin edits, and that
+concurrent orders and holds are served first come, first served without overselling.
 
 ## Test the full flow with Swagger (API only)
 
@@ -205,13 +208,17 @@ All endpoints except register and login need the header `Authorization: Bearer <
 | GET | `/api/products?search=` | Any user | List products, optionally filtered by name or SKU |
 | GET | `/api/products/{id}` | Any user | One product |
 | POST | `/api/products` | Admin | Create a product |
-| PUT | `/api/products/{id}` | Admin | Update a product |
+| PUT | `/api/products/{id}` | Admin | Update a product (send the `version` you read; `409` if it changed since) |
 | DELETE | `/api/products/{id}` | Admin | Delete a product (blocked if it appears in an order) |
 | POST | `/api/orders` | Any user | Place an order |
 | GET | `/api/orders` | Any user | Admin: all orders. Customer: own orders |
 | GET | `/api/orders/{id}` | Any user | One order (customers only see their own) |
 | POST | `/api/orders/{id}/cancel` | Owner or admin | Cancel a `PLACED` order and return its stock |
 | PATCH | `/api/orders/{id}/status` | Admin | Move an order to `SHIPPED`, `DELIVERED` or `CANCELLED` |
+| GET | `/api/reservations` | Any user | My held units and when the hold expires |
+| POST | `/api/reservations` | Any user | Hold units of a product (`{ "productId": 1, "quantity": 2 }`); `400` if they are not free |
+| DELETE | `/api/reservations/{productId}` | Any user | Release my hold on one product |
+| DELETE | `/api/reservations` | Any user | Release everything I hold |
 | GET | `/api/dashboard` | Any user | Summary figures |
 
 **Error format.** Every error has the same shape:
@@ -232,7 +239,7 @@ All endpoints except register and login need the header `Authorization: Bearer <
 | 401 | Missing, invalid or expired token, or wrong password |
 | 403 | Logged in, but the role is not allowed (e.g. a customer creating a product) |
 | 404 | Record not found |
-| 409 | Two requests changed the same product at the same moment; retry |
+| 409 | The product changed while an admin was editing it, or (rarely) a request waited too long for its turn on a product |
 
 ## Project structure
 
@@ -245,11 +252,12 @@ stockflow/
 │   ├── api/                        REST controllers: the public API (Swagger documents this package)
 │   │   ├── AuthController.java
 │   │   ├── ProductController.java
+│   │   ├── ReservationController.java   (holds)
 │   │   ├── OrderController.java
 │   │   └── DashboardController.java
-│   ├── service/                    Business rules (stock checks, order lifecycle, ...)
+│   ├── service/                    Business rules (stock checks, holds, row locks, order lifecycle, ...)
 │   ├── repository/                 Spring Data JPA interfaces: database access
-│   ├── entity/                     JPA entities = database tables (User, Product, Order, OrderItem)
+│   ├── entity/                     JPA entities = database tables (User, Product, Order, OrderItem, Reservation)
 │   ├── dto/                        Request and response objects (Java records) sent over HTTP
 │   ├── security/                   JWT creation, the JWT filter and user loading
 │   ├── config/                     Security rules, Swagger setup, demo data seeder
@@ -289,13 +297,57 @@ Placing an order from the UI:
 7. If anything fails, `GlobalExceptionHandler` turns the exception into the standard error JSON, and the UI
    shows its `message`.
 
+## Edge case: two customers want the same last units
+
+**Scenario.** A product has 2 units left. Two customers pick it, with quantity 2, at the same moment. Only one of
+them can get it, so who should?
+
+**Rule: first come, first served, decided by the server.** Who clicked first in the browser can't be judged fairly
+(network delay is random), so the server decides. As on a cinema booking site, the decision happens when the
+product is **added** to the order, not at the end:
+
+1. The customer whose **Add** reaches the server first gets the units **held** for 5 minutes and sees a countdown.
+   The units leave stock at once.
+2. The other customer is told immediately: *"Not enough stock for X. Requested 2, available 0. 2 more are on hold for
+   other customers and may become available within 5 minutes."* The product is disabled in their list.
+3. If the first customer places the order in time, it is theirs. If they remove it, close the dialog or the timer
+   runs out, the units go back into stock and the next request can take them.
+
+### Which locking is used, and why
+
+| Mechanism | Where | What it does |
+|---|---|---|
+| **Pessimistic locking** (main) | `ProductRepository.findByIdForUpdate` → `SELECT ... FOR UPDATE`, used by `ProductLocks` | Every stock change (hold, release, expiry, order, cancel, admin edit or delete) locks the product row first. A second request for the same product **waits its turn**, then sees the real stock. Several products are locked lowest id first, so there are no deadlocks. |
+| **Optimistic locking** (supporting) | `@Version` on `Product` | A safety net: an update made outside the row locks would be detected and refused. It also refuses **stale admin edits**: the edit form sends the version it was opened with, and if a hold or order changed the product since, the save gets `409`. |
+
+Pessimistic locking suits holds and orders: they are short, often hit the same product, and waiting in line gives
+every loser an accurate "sold out" answer. Optimistic locking suits the admin form, which stays open far too long
+to hold a database lock. Using optimistic locking alone (the earlier design) also prevented overselling, but losers
+got a confusing "please retry" `409`, even when stock was still left.
+
+### Related edge cases and how they end
+
+| Situation | Outcome |
+|---|---|
+| 12 customers order 1 unit each of a product with 5 units, all at once | Exactly 5 succeed; 7 get `400 "Not enough stock"`. Stock never goes below 0 |
+| A customer places the order at the same instant their hold expires | The order and the expiry job queue on the same row lock: the customer either gets the units or finds them released, never both |
+| The customer holding the units closes the browser tab | Units stay held until the timer ends (at most 5 minutes plus up to 5 s for the cleanup job). Reopening **New order** restores them |
+| A customer keeps adding products to stretch their hold | Not possible: all holds in a cart share the timer started by the first one |
+| An admin saves a product form opened before a customer held some units | Refused with `409`, so held units can't be put back on sale and sold twice. Reload and edit again |
+| An admin tries to delete a product that is in someone's cart | Refused with `400` until the hold is released |
+| A request waits more than 10 s for its turn (extreme load) | `409 "Please try again"` (`LOCK_TIMEOUT` in the JDBC URL) |
+
+All of these are covered by the integration tests or by the manual checks M13 to M17 in the
+[Project Guide](docs/PROJECT_GUIDE.md#87-manual-test-checklist). The full walk-through, with a PowerShell race script,
+is in [section 7](docs/PROJECT_GUIDE.md#7-race-conditions-and-holds-who-gets-the-last-unit).
+
 ## Challenges and how they were solved
 
 | # | Challenge | Resolution |
 |---|---|---|
 | 1 | **Shipping React and Spring Boot as one jar.** They are separate builds with separate tools. | `frontend-maven-plugin` downloads a fixed Node version (22.17.1) into `frontend/node` and builds React during `mvn package`. `maven-resources-plugin` copies `frontend/dist` into `classpath:/static`, which Spring Boot serves automatically. One command builds the jar, and nobody needs Node installed globally. |
 | 2 | **Refreshing `/orders` returned 404.** React Router handles URLs in the browser, but a refresh asks the server for `/orders`, which is not a file. | `SpaController` forwards the UI routes to `index.html`, so React loads and shows the right page. All API routes live under `/api`, so they never clash. |
-| 3 | **Overselling under concurrent orders.** Two customers buying the last unit at the same instant could both read "1 in stock" and both succeed. | `Product` has a JPA `@Version` field (optimistic locking). The second update sees the version changed and fails instead of overwriting. The API returns `409`, and the transaction rolls back. A test fires 12 parallel orders at 5 units and checks stock never goes negative. |
+| 3 | **Overselling under concurrent orders, and who gets the last unit.** Two customers buying the last unit at the same instant could both read "1 in stock" and both succeed. | Every stock change first locks the product row (`SELECT ... FOR UPDATE`), so requests for one product are served one at a time, first come, first served. On top of that, **Add** in the order dialog *holds* the units for 5 minutes, like cinema seats: the first customer to add them gets them, others are told they are on hold and may come back. A job releases expired holds every 5 s. Tests fire 12 parallel orders and 12 parallel holds at 5 units and check that exactly 5 succeed. See [Project Guide section 7](docs/PROJECT_GUIDE.md#7-race-conditions-and-holds-who-gets-the-last-unit). |
 | 4 | **Half-finished orders.** If item 2 of an order is out of stock, item 1's stock must not stay reduced. | `placeOrder` is `@Transactional`: the business exception rolls back every change made in that call. |
 | 5 | **Stateless authentication.** There are no server sessions, yet every request must know the user. | On login the server signs a JWT (email, role, expiry). `JwtAuthenticationFilter` verifies the signature on every request. CSRF protection is disabled because the token travels in a header, not a cookie. |
 | 6 | **Role checks in the right place.** Customers must not change products or order status. | `@EnableMethodSecurity` + `@PreAuthorize("hasRole('ADMIN')")` on the controller methods, so the rule sits next to the endpoint it protects. Ownership checks (customers only see their own orders) are in `OrderService`. |
@@ -316,6 +368,8 @@ variable or a command-line flag, e.g. `java -jar target/stockflow-1.0.0.jar --se
 | `server.port` | `8080` | |
 | `app.jwt.secret` | development value | **Set `JWT_SECRET`** (Base64, at least 32 bytes) for anything beyond local use |
 | `app.jwt.expiration-minutes` | `120` | Token lifetime |
+| `app.reservation.hold-time` | `5m` | How long added units stay held (e.g. `90s` for demos) |
+| `app.reservation.cleanup-interval-ms` | `5000` | How often expired holds are released |
 | `spring.datasource.url` | `jdbc:h2:mem:stockflow` | In-memory; see below to keep data |
 
 **Keep data between restarts.** Change the URL to a file database and stop recreating the schema:

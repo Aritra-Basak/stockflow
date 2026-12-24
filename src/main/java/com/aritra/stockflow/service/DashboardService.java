@@ -4,7 +4,6 @@ import com.aritra.stockflow.dto.DashboardResponse;
 import com.aritra.stockflow.dto.OrderResponse;
 import com.aritra.stockflow.dto.ProductResponse;
 import com.aritra.stockflow.entity.OrderStatus;
-import com.aritra.stockflow.entity.Product;
 import com.aritra.stockflow.repository.ProductRepository;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -18,10 +17,13 @@ public class DashboardService {
     private static final int LIST_SIZE = 5;
 
     private final ProductRepository productRepository;
+    private final ProductService productService;
     private final OrderService orderService;
 
-    public DashboardService(ProductRepository productRepository, OrderService orderService) {
+    public DashboardService(ProductRepository productRepository, ProductService productService,
+                            OrderService orderService) {
         this.productRepository = productRepository;
+        this.productService = productService;
         this.orderService = orderService;
     }
 
@@ -32,8 +34,7 @@ public class DashboardService {
     @Transactional(readOnly = true)
     public DashboardResponse getSummary(String email) {
         List<OrderResponse> orders = orderService.getOrders(email); // already scoped to the user's role
-        List<Product> lowStock = productRepository.findByStockQuantityLessThanOrderByStockQuantityAsc(
-                Product.LOW_STOCK_THRESHOLD);
+        List<ProductResponse> lowStock = productService.getLowStockProducts();
 
         long openOrders = orders.stream()
                 .filter(order -> order.status() == OrderStatus.PLACED || order.status() == OrderStatus.SHIPPED)
@@ -50,7 +51,7 @@ public class DashboardService {
                 orders.size(),
                 openOrders,
                 orderValue,
-                lowStock.stream().limit(LIST_SIZE).map(ProductResponse::from).toList(),
+                lowStock.stream().limit(LIST_SIZE).toList(),
                 orders.stream().limit(LIST_SIZE).toList());
     }
 }

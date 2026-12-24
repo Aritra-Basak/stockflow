@@ -12,7 +12,7 @@ import java.security.Principal;
 
 @RestController
 @RequestMapping("/api/dashboard")
-@Tag(name = "4. Dashboard", description = "Summary figures for the home screen")
+@Tag(name = "5. Dashboard", description = "Summary figures for the home screen")
 public class DashboardController {
 
     private final DashboardService dashboardService;

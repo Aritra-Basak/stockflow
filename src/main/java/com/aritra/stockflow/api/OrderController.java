@@ -16,7 +16,7 @@ import java.util.List;
 
 @RestController
 @RequestMapping("/api/orders")
-@Tag(name = "3. Orders", description = "Place orders and follow them through PLACED -> SHIPPED -> DELIVERED")
+@Tag(name = "4. Orders", description = "Place orders and follow them through PLACED -> SHIPPED -> DELIVERED")
 public class OrderController {
 
     private final OrderService orderService;

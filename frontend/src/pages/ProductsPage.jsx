@@ -79,7 +79,7 @@ export default function ProductsPage() {
                 <th>Product</th>
                 <th>Category</th>
                 <th className="num">Price</th>
-                <th className="num">In stock</th>
+                <th className="num">Available</th>
                 {isAdmin && <th className="actions-col" aria-label="Actions" />}
               </tr>
             </thead>
@@ -94,6 +94,9 @@ export default function ProductsPage() {
                     {product.lowStock
                       ? <span className="pill-warn">{product.stockQuantity} · Low</span>
                       : product.stockQuantity}
+                    {product.heldQuantity > 0 && (
+                      <span className="muted small block">{product.heldQuantity} on hold</span>
+                    )}
                   </td>
                   {isAdmin && (
                     <td className="actions-col">
