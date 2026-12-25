@@ -363,7 +363,7 @@ same JSON shape (`ApiError`), so the UI can always display `message` and, for fo
 | `AccessDeniedException` (wrong role) | 403 | "You do not have permission to perform this action" |
 | `NotFoundException` | 404 | "Order 42 not found" |
 | `ConflictException` (stale admin edit) | 409 | "Flex Trainer changed while you were editing it ... Reload it and try again." |
-| `ConcurrencyFailureException` (rare: lock wait timed out) | 409 | "Stock was updated by another request. Please try again." |
+| `ConcurrencyFailureException` (rare: lock wait timed out) | 409 | "This product is busy right now. Please try again in a moment." |
 | Anything unexpected | 500 | "Something went wrong. Please try again later." (details go to the log only) |
 
 ### 6.8 How the UI works

@@ -64,7 +64,7 @@ public class GlobalExceptionHandler {
      */
     @ExceptionHandler(ConcurrencyFailureException.class)
     public ResponseEntity<ApiError> handleConcurrentUpdate(ConcurrencyFailureException ex) {
-        return build(HttpStatus.CONFLICT, "Stock was updated by another request. Please try again.");
+        return build(HttpStatus.CONFLICT, "This product is busy right now. Please try again in a moment.");
     }
 
     @ExceptionHandler(AuthenticationException.class)
